@@ -18,6 +18,7 @@ import {
 } from '../modules/Messages'
 import { ExplorerServer } from './ExplorerServer'
 import winston from 'winston'
+import { type RegisterProfile } from '../driver/RegisterConfig'
 
 export type DriverConfig = {
   version: string
@@ -26,6 +27,7 @@ export type DriverConfig = {
   freq: number
   mostExplorer: boolean
   master?: boolean
+  registerProfile?: RegisterProfile
 }
 
 const DEFAULT_CONFIG: DriverConfig = {
@@ -190,6 +192,7 @@ export class SocketMost {
       this.config.groupAddress,
       this.config.freq,
       this.config.master ?? false,
+      this.config.registerProfile ?? 'default',
     )
 
     this.os8104.on(Os8104Events.MostMessageRx, (message: MostRxMessage) => {

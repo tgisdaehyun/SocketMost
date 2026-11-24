@@ -36,9 +36,11 @@ setTimeout(function() {
     console.log("Registers written, waiting for PLL lock...");
     
     setTimeout(function() {
-      var cm2 = readReg(0x84);
-      var locked = (cm2 & 2) ? "NO" : "YES";
-      console.log("PLL Locked: " + locked + " (CM2=0x" + cm2.toString(16) + ")");
+      // bCM2 is 0x8E (0x84 is bNC); bit7 = PLL unlocked
+      var cm2 = readReg(0x8e);
+      var xsr = readReg(0x81);
+      var locked = (cm2 & 0x80) ? "NO" : "YES";
+      console.log("PLL Locked: " + locked + " (bCM2=0x" + cm2.toString(16) + " bXSR=0x" + xsr.toString(16) + " bNC(0x84)=0x" + readReg(0x84).toString(16) + ")");
       
       if (locked === "YES") {
         console.log("=== MOST Network Active! ===");
@@ -58,7 +60,7 @@ setTimeout(function() {
         writeReg(0xc5, 0x00); // FktID low + OpType
         writeReg(0xc6, 0x01); // TelLen
         writeReg(0xc7, 0x42); // Data: 0x42
-        writeReg(0x85, 0x02); // Trigger TX
+        writeReg(0x85, 0x80); // bMSGC START_TX (0x02 only resets the TX interrupt)
         
         setTimeout(function() {
           var msgStatus = readReg(0x85);

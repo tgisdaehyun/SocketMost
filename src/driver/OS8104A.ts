@@ -1,7 +1,7 @@
 import { Gpio } from 'onoff'
 import spi, { type SpiDevice, type SpiOptions } from 'spi-device'
 import EventEmitter from 'events'
-import { getRegisterConfig } from './RegisterConfig'
+import { getRegisterConfig, type RegisterProfile } from './RegisterConfig'
 import winston from 'winston'
 import { Registers } from './Registers'
 import {
@@ -57,12 +57,20 @@ export class OS8104A extends EventEmitter {
   allocCheck?: NodeJS.Timeout
   deallocCheck?: NodeJS.Timeout
   lockInterval?: NodeJS.Timeout
+  lockPoll?: NodeJS.Timeout
+  registerProfile: RegisterProfile
   multiPartMessage?: TargetMostMessage<number[]>
   multiPartSequence: number
   transceiverLocked: boolean
   master: boolean
 
-  constructor(nodeAddress: number, groupAddress: number, freq: number, master: boolean = false) {
+  constructor(
+    nodeAddress: number,
+    groupAddress: number,
+    freq: number,
+    master: boolean = false,
+    registerProfile: RegisterProfile = 'default',
+  ) {
     super()
     this.logger = winston.loggers.get('driverLogger')
     this.spi = spi.openSync(0, 0, options)
@@ -95,6 +103,7 @@ export class OS8104A extends EventEmitter {
     this.multiPartSequence = 0
     this.transceiverLocked = true
     this.master = master
+    this.registerProfile = registerProfile
     this.allocSourceResult = {
       byte0: -1,
       byte1: -1,
@@ -159,10 +168,16 @@ export class OS8104A extends EventEmitter {
       .then(() => {
         this.logger.debug('stopping reset')
         this.reset.writeSync(1)
-        return this.wait(200)
+        // upstream waited for the power-on interrupt before touching registers;
+        // keep that, but do not hang forever if the edge is missed
+        return this.waitForInterrupt(1000)
       })
-      .then(() => {
-        this.logger.info('initial reset complete carrying out init')
+      .then(gotInt => {
+        this.logger.info(
+          `initial reset complete (power-on int ${gotInt ? 'seen' : 'timeout'}), carrying out init`,
+        )
+        // SCK as output first, as upstream and the Audi MOST25F033 firmware do
+        this.writeReg(Registers.REG_bSDC1, [Registers.bSDC1_SCK_OUTPUT])
         this.resetOs8104()
       })
       .catch(reason => {
@@ -194,6 +209,7 @@ export class OS8104A extends EventEmitter {
       lockStatusPin,
       this.mostStatus.readSync(),
       this.master,
+      this.registerProfile,
     )) {
       this.logger.debug(
         `writing registry: ${entry[0].toString(
@@ -215,8 +231,41 @@ export class OS8104A extends EventEmitter {
       this.writeReg(0x92, [0x16]) // CM3: FREN + AUTO_CRYSTAL + FREQ_REG_RESET
       this.writeReg(0x80, [0xc3]) // XCR: Master + output enable
     }
-    this.wait(500).then(() => {
-      this.checkForLock()
+    // INT is falling-edge triggered: if it is already low no edge will come,
+    // so drain whatever is pending once
+    if (this.interrupt.readSync() === 0) {
+      this.logger.info('interrupt line already active after config, draining')
+      this.interruptHandler()
+    }
+    this.startLockPoll()
+  }
+
+  // Poll for lock instead of a single check 500 ms after config.
+  startLockPoll(intervalMs = 250, timeoutMs = 5000): void {
+    clearInterval(this.lockPoll)
+    const started = Date.now()
+    this.lockPoll = setInterval(() => {
+      if (this.checkForLock()) {
+        clearInterval(this.lockPoll)
+        this.logger.info(`lock after ${Date.now() - started} ms`)
+      } else if (Date.now() - started >= timeoutMs) {
+        clearInterval(this.lockPoll)
+        this.logger.warn(`no lock within ${timeoutMs} ms`)
+      }
+    }, intervalMs)
+  }
+
+  waitForInterrupt(timeoutMs: number): Promise<boolean> {
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        this.interrupt.unwatchAll()
+        resolve(false)
+      }, timeoutMs)
+      this.interrupt.watch(() => {
+        clearTimeout(timer)
+        this.interrupt.unwatchAll()
+        resolve(true)
+      })
     })
   }
 
@@ -610,17 +659,17 @@ export class OS8104A extends EventEmitter {
     }, 500)
   }
 
-  checkForLock(): void {
-    this.logger.debug('checking for lock')
+  checkForLock(): boolean {
     const lockStatus = this.readSingleReg(Registers.REG_bCM2)
-    this.logger.debug(`lock status: 0x${lockStatus.toString(16)} `)
+    const xsr = this.readSingleReg(Registers.REG_bXSR)
     const pllLocked = lockStatus & Registers.bCM2_UNLOCKED
-    this.logger.debug(`pllLocked: ${pllLocked}`)
-    const lockSource =
-      this.readSingleReg(Registers.REG_bXSR) & Registers.bXSR_FREQ_REG_ACT
-    this.logger.debug(`Lock Source: ${lockSource}`)
-    //console.log('checking for lock', lockStatus, pllLocked, lockSource)
-    if (pllLocked === 0 && lockSource === 0) {
+    const lockSource = xsr & Registers.bXSR_FREQ_REG_ACT
+    this.logger.debug(
+      `lock check bCM2=0x${lockStatus.toString(16)} bXSR=0x${xsr.toString(16)} master=${this.master}`,
+    )
+    // As timing master the frequency regulator is enabled (bCM3 FREN), so
+    // bXSR FREQ_REG_ACT may legitimately stay set; only bCM2 decides there.
+    if (pllLocked === 0 && (this.master || lockSource === 0)) {
       this.logger.warn('locked')
       this.emit(Os8104Events.Locked)
       this.writeReg(Registers.REG_bMSGC, [
@@ -628,7 +677,9 @@ export class OS8104A extends EventEmitter {
       ])
       this.transceiverLocked = true
       clearInterval(this.lockInterval)
+      return true
     }
+    return false
   }
 
   parseAllocateResponse(data: Buffer): AllocResult {

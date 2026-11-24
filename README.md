@@ -165,3 +165,11 @@ Download from: https://github.com/rhysmorgan134/most-explorer/releases
 ### Events
 
 See [original README](https://github.com/rhysmorgan134/SocketMost#events) for full event documentation.
+
+### Lock/init fixes (branch fix/lock-init-20261124, untested on hardware)
+- Register writes are an ordered list; interrupt flags are cleared again after `bIE` (the old Map kept the first position).
+- After reset the driver waits for the power-on interrupt (1 s timeout) and sets SCK output first, as upstream did.
+- Lock is polled every 250 ms for up to 5 s instead of a single check after 500 ms; `bCM2`/`bXSR` are logged.
+- As timing master only `bCM2` decides lock (`bXSR` FREQ_REG_ACT is ignored while the frequency regulator runs).
+- `loopback_test.js` now reads `bCM2` at 0x8E (it read 0x84 = `bNC`) and starts TX with `bMSGC` 0x80.
+- Optional `"registerProfile": "audi-f033"` in `config.json` (slave only) replays the 14 register writes of an Audi MOST25 TV converter for comparison on an Audi ring.
