@@ -526,7 +526,8 @@ export class OS8104A extends EventEmitter {
         header.writeUInt8(fBlockID, 4)
         header.writeUInt8(instanceID, 5)
         header.writeUInt16BE((fktID << 4) | opType, 6)
-        header.writeUInt8(telId | data.length, 8)
+        // TelID is the upper nibble, TelLen the lower nibble (parseMostMessage reads it the same way)
+        header.writeUInt8(((telId & 0xf) << 4) | (data.length & 0xf), 8)
         const buf = Buffer.alloc(21)
         const tempData = Buffer.concat([header, Buffer.from(data)])
         tempData.copy(buf, 0, 0, tempData.length)
@@ -607,7 +608,8 @@ export class OS8104A extends EventEmitter {
   }
 
   deallocate(): void {
-    if (this.connectionLabel) {
+    // connection label 0 is valid (first channel), so test for presence, not truthiness
+    if (this.connectionLabel !== undefined && this.connectionLabel >= 0) {
       this.logger.info(
         `Running deallocate for connection label: ${this.connectionLabel.toString(
           16,

@@ -20,7 +20,12 @@
     "lint": "eslint --ext .js,.ts .",
     "format": "prettier --ignore-path .gitignore --write \"**/*.+(js|ts|json)\"",
     "explorer:server": "ts-node src/explorerServer.ts",
-    "test:messaging": "ts-node testing/test.ts"
+    "test:messaging": "ts-node testing/test.ts",
+    "audi:listen": "ts-node src/audi/listen.ts",
+    "audi:inventory": "ts-node src/audi/inventory.ts",
+    "audi:amp-query": "ts-node src/audi/amp-query.ts",
+    "audi:f033": "ts-node src/audi/f033-emu.ts",
+    "test:audi": "ts-node testing/audi-selftest.ts"
   },
   "devDependencies": {
     "@types/node": "^18.11.9",

@@ -131,3 +131,6 @@ dist
 
 .DS_Store
 
+logs/
+inventory.json
+amp-query.json
