@@ -41,12 +41,28 @@ async function main(): Promise<void> {
     )
   }
 
-  const locked = await waitForLock(os, num(args, 'lock-timeout', 10000))
-  log.write({
-    event: locked ? 'locked' : 'no-lock',
-    nodePosition: locked ? os.getNodePosition() : null,
-    maxPosition: locked ? os.getMaxPosition() : null,
+  const { Os8104Events } = require('../modules/Messages') as typeof import('../modules/Messages')
+  let initialLogged = false
+  os.on(Os8104Events.Locked, () => {
+    initialLogged = true
+    log.write({
+      event: 'locked',
+      nodePosition: os.getNodePosition(),
+      maxPosition: os.getMaxPosition(),
+    })
   })
+  os.on(Os8104Events.Unlocked, () => {
+    log.write({ event: 'unlocked' })
+  })
+
+  const locked = await waitForLock(os, num(args, 'lock-timeout', 10000))
+  if (!locked && !initialLogged) {
+    log.write({
+      event: 'waiting-for-ring',
+      nodePosition: null,
+      maxPosition: null,
+    })
+  }
 
   await shutdownOnSignal(() => {
     log.write({ event: 'stop' })

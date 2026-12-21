@@ -24,7 +24,7 @@ export function getRegisterConfig(
   )
 
   if (profile === 'audi-f033' && !master) {
-    return getAudiF033Config({ nodeAddressLow, nodeAddressHigh, groupAddress })
+    return getAudiF033Config({ nodeAddressLow, nodeAddressHigh, groupAddress }, status)
   }
 
   const config: RegisterWrite[] = []
@@ -118,11 +118,13 @@ export function getRegisterConfig(
 // (MOST25F033, 0x08003BA4, 14 writes). Only node/group address come from config.
 // Slave, legacy bypass, PLL locked to MOST RX. For comparison on a real Audi ring,
 // not a default.
-function getAudiF033Config({
-  nodeAddressLow,
-  nodeAddressHigh,
-  groupAddress,
-}: Config): RegisterWrite[] {
+function getAudiF033Config(
+  { nodeAddressLow, nodeAddressHigh, groupAddress }: Config,
+  status = 0,
+): RegisterWrite[] {
+  // Gate TX emitter (0x40) on incoming RX light (status === 0) so downstream
+  // vehicle nodes can sleep when MMI turns light off, and wake immediately when light arrives.
+  const xcr = status ? 0x22 : 0x62
   return [
     [reg.REG_bCM4, 0xc3],
     [reg.REG_bSDC1, 0x10],
@@ -131,7 +133,7 @@ function getAudiF033Config({
     [reg.REG_bNAL, nodeAddressLow],
     [reg.REG_bGA, groupAddress],
     [reg.REG_bCM1, 0x74],
-    [reg.REG_bXCR, 0x62],
+    [reg.REG_bXCR, xcr],
     [reg.REG_bSDC1, 0xd0],
     [reg.REG_bSDC2, 0x64],
     [reg.REG_bXSR, 0x50],

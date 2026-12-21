@@ -156,6 +156,7 @@ export class OS8104A extends EventEmitter {
     this.writeReg(Registers.REG_bXCR, [
       this.readSingleReg(Registers.REG_bXCR) | Registers.bXCR_OUTPUT_ENABLE,
     ])
+    this.startLockPoll()
   }
 
   startUp(): void {
