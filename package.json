@@ -25,6 +25,7 @@
     "audi:inventory": "ts-node src/audi/inventory.ts",
     "audi:amp-query": "ts-node src/audi/amp-query.ts",
     "audi:f033": "ts-node src/audi/f033-emu.ts",
+    "audi:amp-sink": "ts-node src/audi/amp-sink-emu.ts",
     "test:audi": "ts-node testing/audi-selftest.ts"
   },
   "devDependencies": {

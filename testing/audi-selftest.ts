@@ -3,6 +3,7 @@
 import assert from 'assert'
 import { EventEmitter } from 'events'
 import { NdjsonLog, RxAssembler, TxQueue } from '../src/audi/common'
+import { attachAmpSinkHandlers } from '../src/audi/amp-sink-emu'
 import { startF033Emulator } from '../src/audi/f033-emu'
 import { F033_D23, F033_FBLOCK_IDS } from '../src/audi/f033-templates'
 import type { OS8104A } from '../src/driver/OS8104A'
@@ -170,11 +171,59 @@ async function testEmulatorDryRun() {
   console.log('ok f033 dry run (no allocate, no routing, nothing sent)')
 }
 
+async function testAmpSinkEmulator() {
+  const os = new FakeOs()
+  const log = quietLog()
+  const f033 = startF033Emulator(os as unknown as OS8104A, log, {
+    allowTx: true,
+    route: [0x49, 0x59, 0x69, 0x79],
+    srcDelay: 0x01,
+    fblockIds: [0xca, 0x01, 0x22, 0x01],
+    profile: 'audi-f033',
+  })
+  const amp = attachAmpSinkHandlers(os as unknown as OS8104A, f033.rx, f033.tx, log, {
+    allowTx: true,
+    fblockType: 0x31,
+  })
+  const MMI = 0x0100
+
+  // Dual FBlockIDs [CA 01 22 01]
+  os.rxMsg(MMI, 0x01, 0x01, 0x000, 0x1, [])
+  await sleep(20)
+  assert.deepStrictEqual(os.sent.pop()!.data, [0xca, 0x01, 0x22, 0x01])
+
+  // FBlockType 0x0CFD -> 0x31 (Bose 6000)
+  os.rxMsg(MMI, 0x22, 0x01, 0xcfd, 0x1, [])
+  await sleep(20)
+  assert.deepStrictEqual(os.sent.pop(), { target: MMI, fb: 0x22, inst: 0x01, fkt: 0xcfd, op: 0xc, tel: 0, data: [0x31] })
+
+  // Sink 5 (12B AE51) Connect via segmented RX -> routes SX0, SX2, SX3 + bSDC1=0xD3
+  const ch12 = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b]
+  os.rxMsg(MMI, 0x22, 0x01, 0x111, 0x2, [0x00, 0x05, 0x02, ...ch12.slice(0, 8)], 1)
+  os.rxMsg(MMI, 0x22, 0x01, 0x111, 0x2, [0x01, ...ch12.slice(8)], 3)
+  await sleep(40)
+  assert.strictEqual(amp.activeSink(), 0x05)
+  assert.deepStrictEqual(amp.activeChannels(), ch12)
+  assert.strictEqual(os.regs.get(0x82), 0xd3) // bSDC1 unmuted 64*Fs Philips I2S
+  assert.deepStrictEqual([0x47, 0x4f, 0x67, 0x6f].map(a => os.regs.get(a)), [0x10, 0x11, 0x12, 0x13])
+  assert.deepStrictEqual([0x45, 0x4d, 0x65, 0x6d].map(a => os.regs.get(a)), [0x14, 0x15, 0x16, 0x17])
+  assert.deepStrictEqual([0x44, 0x4c, 0x64, 0x6c].map(a => os.regs.get(a)), [0x18, 0x19, 0x1a, 0x1b])
+  assert.strictEqual(os.regs.get(0x57), 0xf8) // 16-bit zero pad
+
+  // DisConnect clears MRT to 0xF8
+  os.rxMsg(MMI, 0x22, 0x01, 0x112, 0x2, [0x05])
+  await sleep(20)
+  assert.strictEqual(amp.activeSink(), null)
+  assert.strictEqual(os.regs.get(0x47), 0xf8)
+  console.log('ok amp-sink emulator (dual [CA 01 22 01], 0xCFD=0x31, Sink 5 12B MRT SX0/SX2/SX3, DisConnect)')
+}
+
 ;(async () => {
   await testReassembly()
   await testTxGate()
   await testEmulator()
   await testEmulatorDryRun()
+  await testAmpSinkEmulator()
   console.log('ALL PASS')
   process.exit(0)
 })().catch(e => {
