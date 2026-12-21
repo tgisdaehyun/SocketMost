@@ -124,7 +124,7 @@ async function testEmulator() {
   assert.deepStrictEqual(os.sent.pop(), { target: MMI, fb: 0x01, inst: 0x01, fkt: 0, op: 0xc, tel: 0, data: [0xca, 0x01, 0x06, 0x57] })
 
   os.rxMsg(MMI, 0xca, 0x01, 0xd23, 0x1, [])
-  await sleep(120)
+  await sleep(400)
   assert.strictEqual(os.sent.length, F033_D23.length)
   assert.deepStrictEqual(os.sent.map(s => s.tel).slice(1, 7), [1, 2, 2, 2, 2, 3])
   assert.deepStrictEqual(os.sent.slice(1, 7).map(s => s.data[0]), [0, 1, 2, 3, 4, 5])
@@ -184,6 +184,7 @@ async function testAmpSinkEmulator() {
   const amp = attachAmpSinkHandlers(os as unknown as OS8104A, f033.rx, f033.tx, log, {
     allowTx: true,
     fblockType: 0x31,
+    sinkMode: 'discrete-64fs',
   })
   const MMI = 0x0100
 

@@ -42,10 +42,14 @@ const FB_AMP = 0x22
 const INST_AMP = 0x01
 
 const MRT_ZERO_FILL = 0xf8
-const SDC1_I2S_UNMUTE_64FS = 0xd3
-const SDC1_I2S_MUTE_64FS = 0xd2
+const SDC1_I2S_UNMUTE = 0xd3
+const SDC1_I2S_MUTE = 0xd2
 
-// OS8104A Upper-Half MRT locations for Mode 1 (64*Fs, 16-bit MSB-first + 16-bit zero pad)
+// Hardware-verified on PiMost V3 HAT (2026-12-21 optical loopback):
+//   - Pi PCM_DIN (BCM 20, ALSA hw:PiMost,1) is wired to OS8104A SX1 (Pin 36) at 32*Fs (bSDC2=0x40):
+//     Upper-Half MRT locations [0x46, 0x56, 0x66, 0x76].
+//   - Custom 5.1 F033 3xI2S tap uses 64*Fs (bSDC2=0x64) on SX0, SX2, SX3.
+const SX1_32FS_PIMOST = [0x46, 0x56, 0x66, 0x76] as const
 const SX0_DATA = [0x47, 0x4f, 0x67, 0x6f] as const
 const SX0_PAD = [0x57, 0x5f, 0x77, 0x7f] as const
 const SX2_DATA = [0x45, 0x4d, 0x65, 0x6d] as const
@@ -53,18 +57,14 @@ const SX2_PAD = [0x55, 0x5d, 0x75, 0x7d] as const
 const SX3_DATA = [0x44, 0x4c, 0x64, 0x6c] as const
 const SX3_PAD = [0x54, 0x5c, 0x74, 0x7c] as const
 
-const ALL_MRT_SLOTS = [
-  ...SX0_DATA,
-  ...SX0_PAD,
-  ...SX2_DATA,
-  ...SX2_PAD,
-  ...SX3_DATA,
-  ...SX3_PAD,
-]
+const ALL_MRT_SLOTS = Array.from({ length: 64 }, (_, i) => 0x40 + i)
+
+export type SinkOutMode = 'pimost-sx1' | 'discrete-64fs'
 
 export type AmpSinkConfig = {
   allowTx: boolean
   fblockType: number // 0x31 Bose 6000, 0x30 B&O
+  sinkMode?: SinkOutMode // default 'pimost-sx1' (32*Fs -> SX1 BCM 20); 'discrete-64fs' -> SX0/SX2/SX3
   fblockIds?: number[] // omit when attachFBlockIdsResponder is already registered by F033
 }
 
@@ -88,6 +88,8 @@ export function attachAmpSinkHandlers(
   let volume = 0x10
   const tone = new Map<number, number[]>()
 
+  const sinkMode: SinkOutMode = cfg.sinkMode ?? 'pimost-sx1'
+
   const clearMrt = () => {
     if (!allowTx) return
     for (const addr of ALL_MRT_SLOTS) {
@@ -98,16 +100,25 @@ export function attachAmpSinkHandlers(
   const routeSinkChannels = (sinkNr: number, channels: number[]) => {
     if (!allowTx) return
     clearMrt()
-    for (let i = 0; i < 4 && i < channels.length; i++) {
-      os.writeReg(SX0_DATA[i], [channels[i]])
-    }
-    if (sinkNr === 0x05 && channels.length >= 12) {
-      for (let i = 0; i < 4; i++) {
-        os.writeReg(SX2_DATA[i], [channels[4 + i]])
-        os.writeReg(SX3_DATA[i], [channels[8 + i]])
+    if (sinkMode === 'pimost-sx1') {
+      os.writeReg(Registers.REG_bSDC2, [Registers.bSDC2_SCK_32F])
+      for (let i = 0; i < 4 && i < channels.length; i++) {
+        os.writeReg(SX1_32FS_PIMOST[i], [channels[i]])
+      }
+    } else {
+      os.writeReg(Registers.REG_bSDC2, [0x64])
+      for (let i = 0; i < 4 && i < channels.length; i++) {
+        os.writeReg(SX0_DATA[i], [channels[i]])
+      }
+      if (sinkNr === 0x05 && channels.length >= 12) {
+        for (let i = 0; i < 4; i++) {
+          os.writeReg(SX2_DATA[i], [channels[4 + i]])
+          os.writeReg(SX3_DATA[i], [channels[8 + i]])
+        }
       }
     }
-    os.writeReg(Registers.REG_bSDC1, [muted ? SDC1_I2S_MUTE_64FS : SDC1_I2S_UNMUTE_64FS])
+    os.writeReg(Registers.REG_bSDC3, [0x00])
+    os.writeReg(Registers.REG_bSDC1, [muted ? SDC1_I2S_MUTE : SDC1_I2S_UNMUTE])
   }
 
   const reply = (to: number, fktID: number, data: number[], opType = 0xc) =>
@@ -208,7 +219,7 @@ export function attachAmpSinkHandlers(
           }
           muted = (d[0] ?? 0) !== 0
           if (allowTx) {
-            os.writeReg(Registers.REG_bSDC1, [muted ? SDC1_I2S_MUTE_64FS : SDC1_I2S_UNMUTE_64FS])
+            os.writeReg(Registers.REG_bSDC1, [muted ? SDC1_I2S_MUTE : SDC1_I2S_UNMUTE])
           }
           log.write({ event: 'amp-mute', muted, raw: bytesHex(d) })
           await reply(r.src, 0x114, d.length ? d : [muted ? 1 : 0])
@@ -258,6 +269,8 @@ async function main(): Promise<void> {
   const allowTx = flag(args, 'allow-tx')
   const withF033 = flag(args, 'with-f033')
   const ampTypeArg = String(args['amp-type'] ?? 'bose').toLowerCase()
+  const sinkMode: SinkOutMode =
+    args['sink-mode'] === 'discrete-64fs' ? 'discrete-64fs' : 'pimost-sx1'
   const fblockType =
     ampTypeArg === 'bando' || ampTypeArg === 'bo'
       ? 0x30
@@ -298,11 +311,11 @@ async function main(): Promise<void> {
       profile: opts.profile,
     })
     f033Release = f033.release
-    attachAmpSinkHandlers(os, f033.rx, f033.tx, log, { allowTx, fblockType })
+    attachAmpSinkHandlers(os, f033.rx, f033.tx, log, { allowTx, fblockType, sinkMode })
   } else {
     const rx = new RxAssembler(os, log)
     const tx = new TxQueue(os, allowTx, log)
-    attachAmpSinkHandlers(os, rx, tx, log, { allowTx, fblockType, fblockIds })
+    attachAmpSinkHandlers(os, rx, tx, log, { allowTx, fblockType, sinkMode, fblockIds })
   }
 
   const locked = await waitForLock(os, num(args, 'lock-timeout', 15000))
