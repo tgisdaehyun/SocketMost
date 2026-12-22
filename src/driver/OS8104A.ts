@@ -1,5 +1,5 @@
-import { Gpio } from 'onoff'
-import spi, { type SpiDevice, type SpiOptions } from 'spi-device'
+import type { Gpio } from 'onoff'
+import type { SpiDevice, SpiOptions } from 'spi-device'
 import EventEmitter from 'events'
 import { getRegisterConfig, type RegisterProfile } from './RegisterConfig'
 import winston from 'winston'
@@ -72,24 +72,30 @@ export class OS8104A extends EventEmitter {
     registerProfile: RegisterProfile = 'default',
   ) {
     super()
+    // Load native SPI/GPIO bindings lazily in the constructor so protocol and
+    // interruptHandler unit tests can import OS8104A on hosts without epoll/SPI.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const spi = require('spi-device') as typeof import('spi-device')
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { Gpio: GpioCtor } = require('onoff') as typeof import('onoff')
     this.logger = winston.loggers.get('driverLogger')
     this.spi = spi.openSync(0, 0, options)
 
     const gpiConfig = getPiGpioConfig()
     this.logger.info('GPIO config: ' + JSON.stringify(gpiConfig))
-    this.interrupt = new Gpio(gpiConfig.interrupt, 'in', 'falling')
+    this.interrupt = new GpioCtor(gpiConfig.interrupt, 'in', 'falling')
     // TODO this had an unnoticed type error for debounce, now TS has saved the day, it may mess things up
     // now that it's actually working
-    this.fault = new Gpio(gpiConfig.fault, 'in', 'both', {
+    this.fault = new GpioCtor(gpiConfig.fault, 'in', 'both', {
       debounceTimeout: 3,
     })
-    this.status = new Gpio(gpiConfig.status, 'in', 'both', {
+    this.status = new GpioCtor(gpiConfig.status, 'in', 'both', {
       debounceTimeout: 1,
     })
-    this.mostStatus = new Gpio(gpiConfig.mostStatus, 'in', 'both', {
+    this.mostStatus = new GpioCtor(gpiConfig.mostStatus, 'in', 'both', {
       debounceTimeout: 1,
     })
-    this.reset = new Gpio(gpiConfig.reset, 'out')
+    this.reset = new GpioCtor(gpiConfig.reset, 'out')
     this.freq = freq
     // TODO not sure why these were buffers, need to review
     this.nodeAddressBuf = Buffer.alloc(2)
@@ -222,6 +228,9 @@ export class OS8104A extends EventEmitter {
     const mode = this.readReg(0x80).readUInt8() & 32 ? 'Legacy' : 'Enhanced'
     this.logger.info(`running in ${mode} mode`)
     this.logger.info(`register bXCR ${this.readReg(0x80).toString()}`)
+    // Ensure async packet interrupts stay disabled (bPCTC = 0) to reserve
+    // 180 kHz SPI bandwidth strictly for Control + sync channel management.
+    this.writeReg(Registers.REG_bPCTC, [0x00])
     this.interrupt.watch(() => {
       this.logger.silly('interrupt active')
       this.interruptHandler()
@@ -337,74 +346,102 @@ export class OS8104A extends EventEmitter {
   }
 
   interruptHandler(): void {
-    // Read interrupts
+    // Read all latched message/status interrupt flags once and handle every
+    // active bit independently in a single pass so simultaneous RX + TX (or
+    // NET_CHANGED / ERR) never drop an interrupt edge.
     const interrupts = this.readSingleReg(Registers.REG_bMSGS)
+    let resetMask = 0
+    let handled = false
+    let rxMessage: Buffer | null = null
+    let txHandled = false
+    let allocBuf: Buffer | null = null
+    let getSourceBuf: Buffer | null = null
+    let deallocBuf: Buffer | null = null
+
     if ((interrupts & Registers.bMSGS_MESS_RECEIVED) > 0) {
-      this.logger.debug(`message received`)
-      this.parseMostMessage(this.readReg(0xa0, 20))
-      this.logger.silly(`resetting message received interrupt`)
-      this.writeReg(Registers.REG_bMSGC, [
-        this.readSingleReg(Registers.REG_bMSGC) |
-          Registers.bMSGC_RESET_MESSAGE_RX_INT |
-          Registers.bMSGC_RECEIVE_BUFF_EN,
-      ])
-    } else if ((interrupts & Registers.bMSGS_ERR) > 0) {
-      this.logger.warn(`most error active`)
+      handled = true
+      this.logger.debug('message received')
+      rxMessage = this.readReg(Registers.REG_mRCMB, 20)
+      resetMask |= Registers.bMSGC_RESET_MESSAGE_RX_INT
+    }
+
+    if ((interrupts & Registers.bMSGS_ERR) > 0) {
+      handled = true
+      this.logger.warn('most error active')
       if (this.transceiverLocked) {
-        this.parseFault(this.readSingleReg(Registers.REG_bXSR))
+        if (this.parseFault(this.readSingleReg(Registers.REG_bXSR), false)) {
+          resetMask |= Registers.bMSGC_RESET_ERR_INT
+        }
       }
-    } else if ((interrupts & Registers.bMSGS_MESS_TRANSMITTED) > 0) {
+    }
+
+    if ((interrupts & Registers.bMSGS_MESS_TRANSMITTED) > 0) {
+      handled = true
+      txHandled = true
       this.logger.debug('message transmitted interrupts')
-      this.writeReg(Registers.REG_bMSGC, [
-        this.readSingleReg(Registers.REG_bMSGC) |
-          Registers.bMSGC_RESET_MESSAGE_TX_INT,
-      ])
+      resetMask |= Registers.bMSGC_RESET_MESSAGE_TX_INT
       if (this.awaitAlloc) {
         this.logger.debug('alloc result available')
-        const res = this.readReg(Registers.REG_mXCMB, 20)
-        this.allocResult = this.parseAllocateResponse(res)
-        this.logger.info('allocResults: ' + JSON.stringify(this.allocResult))
-        this.emit(Os8104Events.AllocResult, this.allocResult)
-        this.writeReg(Registers.REG_bMSGC, [
-          this.readSingleReg(Registers.REG_bMSGC) & ~Registers.bMSGC_START_TX,
-        ])
+        allocBuf = this.readReg(Registers.REG_mXCMB, 20)
         this.awaitAlloc = false
         clearTimeout(this.allocTimeout)
       } else if (this.awaitGetSource) {
-        const res = this.readReg(Registers.REG_mXCMB, 20)
-        this.getSourceResult = this.parseRemoteGetSource(res)
+        getSourceBuf = this.readReg(Registers.REG_mXCMB, 20)
+        this.awaitGetSource = false
+        clearTimeout(this.getSourceTimeout)
+      } else if (this.awaitDealloc) {
+        deallocBuf = this.readReg(Registers.REG_mXCMB, 20)
+        this.awaitDealloc = false
+        clearTimeout(this.deallocTimeout)
+      }
+    }
+
+    if ((interrupts & Registers.bMSGS_NET_CHANGED) > 0) {
+      handled = true
+      this.logger.info('Network Changed')
+      resetMask |= Registers.bMSGC_RESET_NET_CONF_CHANGE
+    }
+
+    if (!handled) {
+      this.logger.info(
+        'unknown interrupt, checked: net changed, message transmitted, error, message status',
+      )
+      return
+    }
+
+    // Issue one combined REG_bMSGC reset write (clearing START_TX while keeping
+    // the RX buffer enabled) before dispatching events that may start a new TX.
+    if (resetMask !== 0) {
+      this.logger.silly(
+        `resetting bMSGC interrupts: 0x${resetMask.toString(16)}`,
+      )
+      this.writeReg(Registers.REG_bMSGC, [
+        resetMask | Registers.bMSGC_RECEIVE_BUFF_EN,
+      ])
+    }
+
+    if (rxMessage !== null) {
+      this.parseMostMessage(rxMessage)
+    }
+
+    if (txHandled) {
+      if (allocBuf !== null) {
+        this.allocResult = this.parseAllocateResponse(allocBuf)
+        this.logger.info('allocResults: ' + JSON.stringify(this.allocResult))
+        this.emit(Os8104Events.AllocResult, this.allocResult)
+      } else if (getSourceBuf !== null) {
+        this.getSourceResult = this.parseRemoteGetSource(getSourceBuf)
         this.logger.info(
           'remote source result: ' + JSON.stringify(this.getSourceResult),
         )
         this.emit(Os8104Events.GetSourceResult, this.getSourceResult)
-        this.writeReg(Registers.REG_bMSGC, [
-          this.readSingleReg(Registers.REG_bMSGC) & ~Registers.bMSGC_START_TX,
-        ])
-        this.awaitGetSource = false
-        clearTimeout(this.getSourceTimeout)
-      } else if (this.awaitDealloc) {
-        const res = this.readReg(Registers.REG_mXCMB, 20)
-        this.deallocResult = this.parseDeallocateResponse(res)
+      } else if (deallocBuf !== null) {
+        this.deallocResult = this.parseDeallocateResponse(deallocBuf)
         this.logger.info('dealloc result' + JSON.stringify(this.deallocResult))
         this.emit(Os8104Events.DeallocResult, this.deallocResult)
-        this.writeReg(Registers.REG_bMSGC, [
-          this.readSingleReg(Registers.REG_bMSGC) & ~Registers.bMSGC_START_TX,
-        ])
-        this.awaitDealloc = false
-        clearTimeout(this.deallocTimeout)
       }
       this.logger.debug('message sent interrupt')
       this.emit(Os8104Events.MessageSent)
-    } else if ((interrupts & Registers.bMSGS_NET_CHANGED) > 0) {
-      this.logger.info('Network Changed')
-      this.writeReg(Registers.REG_bMSGC, [
-        this.readSingleReg(Registers.REG_bMSGC) |
-          Registers.bMSGC_RESET_NET_CONF_CHANGE,
-      ])
-    } else {
-      this.logger.info(
-        'unknown interrupt, checked: net changed, message transmitted, error, message status',
-      )
     }
   }
 
@@ -439,7 +476,7 @@ export class OS8104A extends EventEmitter {
     this.emit(Os8104Events.MostMessageRx, data)
   }
 
-  parseFault(data: number): void {
+  parseFault(data: number, writeReset = true): boolean {
     console.log('Error', this.fault.readSync(), data)
     this.logger.error(`parsing fault mask: ${data.toString(16)}`)
     const masks = this.readSingleReg(Registers.REG_bXSR)
@@ -465,14 +502,20 @@ export class OS8104A extends EventEmitter {
         this.lockInterval = setInterval(() => {
           this.checkForLock()
         }, 100)
+        return false
       }
     } else {
       console.log('resetting in parse')
       this.logger.debug('resetting fault')
-      this.writeReg(Registers.REG_bMSGC, [
-        this.readSingleReg(Registers.REG_bMSGC) | Registers.bMSGC_RESET_ERR_INT,
-      ])
+      if (writeReset) {
+        this.writeReg(Registers.REG_bMSGC, [
+          this.readSingleReg(Registers.REG_bMSGC) |
+            Registers.bMSGC_RESET_ERR_INT,
+        ])
+      }
+      return true
     }
+    return false
   }
 
   sendControlMessage(

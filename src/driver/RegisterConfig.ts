@@ -96,6 +96,10 @@ export function getRegisterConfig(
   // Transceiver Status
   config.push([reg.REG_bXSR, reg.bXSR_CODING_ERR_MASK | reg.bXSR_SPDIF_ERR_MASK])
 
+  // Keep async packet RX/TX interrupts disabled so 180 kHz SPI bandwidth is
+  // 100% reserved for Control + synchronous audio channel management.
+  config.push([reg.REG_bPCTC, 0x00])
+
   // Interrupt Enable
   config.push([
     reg.REG_bIE,
@@ -137,6 +141,7 @@ function getAudiF033Config(
     [reg.REG_bSDC1, 0xd0],
     [reg.REG_bSDC2, 0x64],
     [reg.REG_bXSR, 0x50],
+    [reg.REG_bPCTC, 0x00],
     [reg.REG_bIE, 0x0f],
     [reg.REG_bMSGC, 0x0f],
     [reg.REG_bSDC3, 0x00],

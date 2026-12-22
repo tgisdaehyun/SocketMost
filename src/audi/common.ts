@@ -4,6 +4,7 @@
 // receives and logs.
 import '../log'
 import fs from 'fs'
+import net from 'net'
 import path from 'path'
 import type { OS8104A } from '../driver/OS8104A'
 import { type RegisterProfile } from '../driver/RegisterConfig'
@@ -301,6 +302,20 @@ export class RxAssembler {
   }
 }
 
+export const FBLOCK_KOMO = 0xd7
+
+// Guard against ever advertising FBlock 0xD7 (KOMO / Instrument Cluster) on an
+// Audi ring, where colliding with J285 Kombi disrupts cluster MOST traffic.
+export function assertNoKomoFBlock(payload: number[]): void {
+  for (let i = 0; i < payload.length; i += 2) {
+    if (payload[i] === FBLOCK_KOMO) {
+      throw new Error(
+        'Refusing to advertise FBlock 0xD7 (KOMO): reserved for instrument cluster',
+      )
+    }
+  }
+}
+
 // NetBlock.FBlockIDs responder: a node that joins the ring is queried by the
 // NetworkMaster; answering keeps the master from retrying.
 // `payload` is the FBlockID/InstID byte list to report (e.g. CA 01 06 57).
@@ -310,6 +325,7 @@ export function attachFBlockIdsResponder(
   payload: number[],
   onRequest?: (r: Reply) => void,
 ): void {
+  assertNoKomoFBlock(payload)
   rx.onReply(r => {
     if (r.fBlockID !== 0x01 || r.fktID !== 0x000 || r.opType !== 0x1) return
     onRequest?.(r)
@@ -322,6 +338,191 @@ export function attachFBlockIdsResponder(
       data: payload,
     })
   })
+}
+
+// ---------------------------------------------------------------- telemetry
+export type TelemetryOptions = {
+  port?: number
+  sockPath?: string
+}
+
+export type TelemetryState = {
+  locked: boolean
+  nodePosition: number | null
+  maxPosition: number | null
+  allocatedChannels: number[] | null
+}
+
+export function telemetryOptionsFromArgs(args: Args): TelemetryOptions {
+  const out: TelemetryOptions = {}
+  if (args['telemetry-port'] !== undefined) {
+    const p = num(args, 'telemetry-port', -1)
+    if (!Number.isInteger(p) || p < 0 || p > 65535) {
+      throw new Error(`invalid --telemetry-port: ${args['telemetry-port']}`)
+    }
+    out.port = p
+  }
+  if (typeof args['telemetry-sock'] === 'string' && args['telemetry-sock'].length > 0) {
+    out.sockPath = args['telemetry-sock']
+  }
+  return out
+}
+
+export function describeCaKind(fktID: number): string {
+  switch (fktID) {
+    case 0x101:
+      return 'audio-allocate'
+    case 0x102:
+      return 'audio-deallocate'
+    case 0x20b:
+      return 'tv-source-state'
+    case 0xc05:
+      return 'tv-status'
+    case 0xd23:
+      return 'tv-capabilities'
+    default:
+      return 'tv-key-or-control'
+  }
+}
+
+// Opt-in local JSON-lines status/telemetry server (127.0.0.1 TCP and/or Unix socket).
+export class TelemetryServer {
+  private tcpServer: net.Server | null = null
+  private unixServer: net.Server | null = null
+  private clients = new Set<net.Socket>()
+  private state: TelemetryState
+
+  constructor(
+    private opts: TelemetryOptions,
+    initial: Partial<TelemetryState> = {},
+  ) {
+    this.state = {
+      locked: initial.locked ?? false,
+      nodePosition: initial.nodePosition ?? null,
+      maxPosition: initial.maxPosition ?? null,
+      allocatedChannels: initial.allocatedChannels ?? null,
+    }
+  }
+
+  private onClient = (sock: net.Socket): void => {
+    this.clients.add(sock)
+    sock.on('error', () => {
+      this.clients.delete(sock)
+    })
+    sock.on('close', () => {
+      this.clients.delete(sock)
+    })
+    sock.write(
+      JSON.stringify({
+        ts: Date.now(),
+        event: 'snapshot',
+        ...this.state,
+      }) + '\n',
+    )
+  }
+
+  async start(): Promise<void> {
+    if (this.opts.port !== undefined) {
+      const srv = net.createServer(this.onClient)
+      await new Promise<void>((resolve, reject) => {
+        srv.once('error', reject)
+        srv.listen(this.opts.port, '127.0.0.1', () => {
+          srv.removeListener('error', reject)
+          resolve()
+        })
+      })
+      this.tcpServer = srv
+    }
+    if (this.opts.sockPath) {
+      try {
+        fs.unlinkSync(this.opts.sockPath)
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+      }
+      const srv = net.createServer(this.onClient)
+      await new Promise<void>((resolve, reject) => {
+        srv.once('error', reject)
+        srv.listen(this.opts.sockPath!, () => {
+          srv.removeListener('error', reject)
+          resolve()
+        })
+      })
+      this.unixServer = srv
+    }
+  }
+
+  tcpPort(): number | null {
+    const addr = this.tcpServer?.address()
+    return addr && typeof addr === 'object' ? addr.port : null
+  }
+
+  getState(): TelemetryState {
+    return {
+      ...this.state,
+      allocatedChannels: this.state.allocatedChannels
+        ? [...this.state.allocatedChannels]
+        : null,
+    }
+  }
+
+  updateState(
+    patch: Partial<TelemetryState>,
+    reason: string,
+    extra: Record<string, unknown> = {},
+  ): void {
+    this.state = {
+      ...this.state,
+      ...patch,
+      allocatedChannels:
+        patch.allocatedChannels !== undefined
+          ? patch.allocatedChannels
+            ? [...patch.allocatedChannels]
+            : null
+          : this.state.allocatedChannels,
+    }
+    this.broadcast({ event: 'state', reason, ...extra })
+  }
+
+  broadcast(rec: Record<string, unknown>): void {
+    if (this.clients.size === 0) return
+    const line =
+      JSON.stringify({
+        ts: Date.now(),
+        ...this.state,
+        ...rec,
+      }) + '\n'
+    for (const c of [...this.clients]) {
+      try {
+        c.write(line)
+      } catch {
+        this.clients.delete(c)
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    for (const c of [...this.clients]) {
+      c.destroy()
+    }
+    this.clients.clear()
+    if (this.tcpServer) {
+      const srv = this.tcpServer
+      this.tcpServer = null
+      await new Promise<void>(resolve => srv.close(() => resolve()))
+    }
+    if (this.unixServer) {
+      const srv = this.unixServer
+      this.unixServer = null
+      await new Promise<void>(resolve => srv.close(() => resolve()))
+      if (this.opts.sockPath) {
+        try {
+          fs.unlinkSync(this.opts.sockPath)
+        } catch {
+          // ignore cleanup race
+        }
+      }
+    }
+  }
 }
 
 export function parseByteList(s: string | boolean | undefined): number[] {

@@ -12,6 +12,7 @@
 //   npx ts-node src/audi/f033-emu.ts [--allow-tx] [--node 0x0101] [--group 0x02]
 //        [--profile audi-f033|default] [--route pimost|f033|"49 59 69 79"]
 //        [--src-delay 0x01] [--fblock-ids "CA 01 06 57"] [--log-dir logs]
+//        [--telemetry-port 17020] [--telemetry-sock /run/pimost-f033.sock]
 //
 // Remove the real converter from the ring first (same node address 0x0101).
 // Without --allow-tx this is a dry run: requests are logged, replies are logged
@@ -23,8 +24,11 @@ import {
   NdjsonLog,
   Reply,
   RxAssembler,
+  TelemetryServer,
   TxQueue,
+  assertNoKomoFBlock,
   attachFBlockIdsResponder,
+  describeCaKind,
   flag,
   nodeOptionsFromArgs,
   num,
@@ -32,6 +36,7 @@ import {
   parseArgs,
   parseByteList,
   shutdownOnSignal,
+  telemetryOptionsFromArgs,
   waitForLock,
 } from './common'
 import {
@@ -76,12 +81,14 @@ export type F033Config = {
   srcDelay: number
   fblockIds: number[]
   profile: 'default' | 'audi-f033'
+  telemetry?: TelemetryServer
 }
 
 // Core of the emulator, independent of argument parsing so it can be driven by
 // a fake driver in tests (testing/audi-selftest.ts).
 export function startF033Emulator(os: OS8104A, log: NdjsonLog, cfg: F033Config) {
-  const { allowTx, route, srcDelay, fblockIds } = cfg
+  const { allowTx, route, srcDelay, fblockIds, telemetry } = cfg
+  assertNoKomoFBlock(fblockIds)
   const opts = { profile: cfg.profile }
   const rx = new RxAssembler(os, log)
   const tx = new TxQueue(os, allowTx, log)
@@ -113,6 +120,7 @@ export function startF033Emulator(os: OS8104A, log: NdjsonLog, cfg: F033Config) 
       log.write({ event: 'resource-allocate', res })
       if (!res || res.answer1 !== 'ALLOC_GRANT') {
         log.write({ event: 'allocate-failed', srcNr })
+        telemetry?.broadcast({ event: 'allocate-failed', srcNr })
         return
       }
       granted = [res.loc1, res.loc2, res.loc3, res.loc4]
@@ -124,6 +132,11 @@ export function startF033Emulator(os: OS8104A, log: NdjsonLog, cfg: F033Config) 
         ])
       }
       log.write({ event: 'routed', channels: bytesHex(granted), refs: bytesHex(route) })
+      telemetry?.updateState(
+        { allocatedChannels: [...granted] },
+        'allocated',
+        { channelsHex: bytesHex(granted), refsHex: bytesHex(route), srcNr },
+      )
     }
     const channels = granted ?? F033_ALLOCATE_RESULT.slice(2)
     await tx.send({
@@ -146,6 +159,7 @@ export function startF033Emulator(os: OS8104A, log: NdjsonLog, cfg: F033Config) 
       log.write({ event: 'resource-deallocate', res })
       // On DEALLOC_GRANT the driver restores RE[loc] = loc (network pass-through).
       granted = null
+      telemetry?.updateState({ allocatedChannels: null }, 'deallocated')
     }
     await tx.send({
       target: r.src,
@@ -159,6 +173,15 @@ export function startF033Emulator(os: OS8104A, log: NdjsonLog, cfg: F033Config) 
 
   rx.onReply(r => {
     if (r.fBlockID !== FB) return
+    telemetry?.broadcast({
+      event: 'ca-event',
+      kind: describeCaKind(r.fktID),
+      src: hex4(r.src),
+      inst: hex2(r.instanceID),
+      fkt: r.fktID.toString(16).padStart(3, '0'),
+      op: r.opType.toString(16),
+      data: bytesHex(r.data),
+    })
     // Like the original (0x08002D0C) ignore Status/Result (C) and Error (F).
     if (r.opType === 0xc || r.opType === 0xf) return
     if (r.instanceID !== INST && r.instanceID !== 0x00) {
@@ -201,9 +224,29 @@ export function startF033Emulator(os: OS8104A, log: NdjsonLog, cfg: F033Config) 
     void run()
   })
 
+  os.on(Os8104Events.Locked, () => {
+    telemetry?.updateState(
+      {
+        locked: true,
+        nodePosition: os.getNodePosition(),
+        maxPosition: os.getMaxPosition(),
+      },
+      'locked',
+    )
+  })
+
   os.on(Os8104Events.Unlocked, () => {
     log.write({ event: 'unlocked', hadChannels: granted ? bytesHex(granted) : null })
     granted = null
+    telemetry?.updateState(
+      {
+        locked: false,
+        nodePosition: null,
+        maxPosition: null,
+        allocatedChannels: null,
+      },
+      'unlocked',
+    )
   })
 
   const release = async () => {
@@ -214,9 +257,10 @@ export function startF033Emulator(os: OS8104A, log: NdjsonLog, cfg: F033Config) 
         return wait
       })
       granted = null
+      telemetry?.updateState({ allocatedChannels: null }, 'released')
     }
   }
-  return { rx, tx, release, granted: () => granted }
+  return { rx, tx, release, granted: () => granted, telemetry }
 }
 
 async function main(): Promise<void> {
@@ -234,21 +278,51 @@ async function main(): Promise<void> {
   const srcDelay = num(args, 'src-delay', F033_ALLOCATE_RESULT[1])
   const fblockIds =
     args['fblock-ids'] !== undefined ? parseByteList(args['fblock-ids']) : F033_FBLOCK_IDS
+  assertNoKomoFBlock(fblockIds)
+
+  const telemetryOpts = telemetryOptionsFromArgs(args)
+  let telemetry: TelemetryServer | undefined
+  if (telemetryOpts.port !== undefined || telemetryOpts.sockPath !== undefined) {
+    telemetry = new TelemetryServer(telemetryOpts)
+    await telemetry.start()
+  }
 
   const log = new NdjsonLog('f033-emu', (args['log-dir'] as string) || 'logs')
-  log.write({ event: 'start', opts, allowTx, route: bytesHex(route), srcDelay, fblockIds: bytesHex(fblockIds) })
+  log.write({
+    event: 'start',
+    opts,
+    allowTx,
+    route: bytesHex(route),
+    srcDelay,
+    fblockIds: bytesHex(fblockIds),
+    telemetryPort: telemetry?.tcpPort() ?? null,
+    telemetrySock: telemetryOpts.sockPath ?? null,
+  })
   const os = openDriver(opts)
-  const emu = startF033Emulator(os, log, { allowTx, route, srcDelay, fblockIds, profile: opts.profile })
+  const emu = startF033Emulator(os, log, {
+    allowTx,
+    route,
+    srcDelay,
+    fblockIds,
+    profile: opts.profile,
+    telemetry,
+  })
 
   const locked = await waitForLock(os, num(args, 'lock-timeout', 15000))
+  const nodePosition = locked ? os.getNodePosition() : null
+  const maxPosition = locked ? os.getMaxPosition() : null
   log.write({
     event: locked ? 'locked' : 'no-lock',
-    nodePosition: locked ? os.getNodePosition() : null,
-    maxPosition: locked ? os.getMaxPosition() : null,
+    nodePosition,
+    maxPosition,
   })
+  if (locked) {
+    telemetry?.updateState({ locked: true, nodePosition, maxPosition }, 'locked')
+  }
 
   await shutdownOnSignal(async () => {
     await emu.release()
+    await telemetry?.close()
     log.write({ event: 'stop' })
     log.close()
   })
